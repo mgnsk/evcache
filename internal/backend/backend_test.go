@@ -184,6 +184,7 @@ func TestConcurrentFetch(t *testing.T) {
 		b.Init(0, backend.FIFO, 0, 0)
 		t.Cleanup(b.Close)
 
+		errFetch := fmt.Errorf("error fetching value")
 		errCh := make(chan error)
 		fetchStarted := make(chan struct{})
 
@@ -196,15 +197,53 @@ func TestConcurrentFetch(t *testing.T) {
 
 		<-fetchStarted
 		go func() {
-			errCh <- fmt.Errorf("error fetching value")
+			errCh <- errFetch
 		}()
 
-		v, err := b.Fetch("key", func() (string, error) {
+		called := false
+		_, err := b.Fetch("key", func() (string, error) {
+			called = true
 			return "value", nil
 		})
 
+		Equal(t, called, false)
+		Equal(t, err, errFetch)
+
+		// Subsequent fetch after the failed in-flight call succeeds.
+		v, err := b.Fetch("key", func() (string, error) {
+			return "value", nil
+		})
 		Must(t, err)
 		Equal(t, v, "value")
+	})
+
+	t.Run("store unblocks waiting fetch", func(t *testing.T) {
+		var b backend.Backend[string, string]
+		b.Init(0, backend.FIFO, 0, 0)
+		t.Cleanup(b.Close)
+
+		unblock := startBlockedFetch(t, &b)
+		defer unblock()
+
+		waiterDone := make(chan string, 1)
+		go func() {
+			v, err := b.Fetch("key", func() (string, error) {
+				return "from-waiter", nil
+			})
+			Must(t, err)
+			waiterDone <- v
+		}()
+
+		// Give the waiter a moment to join the in-flight call, then overwrite via Store.
+		time.Sleep(10 * time.Millisecond)
+		b.Store("key", "from-store")
+
+		select {
+		case v := <-waiterDone:
+			Equal(t, v, "from-store")
+		case <-time.After(time.Second):
+			t.Fatal("waiting Fetch did not unblock after Store")
+		}
 	})
 
 	t.Run("returns value", func(t *testing.T) {

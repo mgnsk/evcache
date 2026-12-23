@@ -35,20 +35,36 @@ func (p Policy) String() string {
 	}
 }
 
-const minMapShrinkLen = 128
+const (
+	minMapShrinkLen = 128
+	maxFreeCalls    = 16
+)
+
+type call[V any] struct {
+	wg          sync.WaitGroup
+	val         V
+	err         error
+	next        *call[V]
+	hasWaiters  bool
+	overwritten bool
+	panicked    bool
+}
 
 // Backend implements cache backend.
 type Backend[K comparable, V any] struct {
 	start            time.Time
 	done             chan struct{}
 	timer            *time.Timer                       // timer until the next element expiry.
-	xmap             map[K]*list.Element[Record[K, V]] // map of uninitialized and initialized elements
+	xmap             map[K]*list.Element[Record[K, V]] // map of initialized elements
+	inflight         map[K]*call[V]                    // map of in-flight Fetch calls
+	freeCalls        *call[V]                          // bounded freelist of unused call structs
 	list             list.List[Record[K, V]]           // list of initialized elements
 	earliestExpireAt int64
 	cap              int
 	defaultTTL       time.Duration
 	debounce         time.Duration
 	maxLen           int
+	numFreeCalls     int
 	mu               sync.Mutex
 	closeOnce        sync.Once
 	policy           Policy
@@ -91,8 +107,8 @@ func (b *Backend[K, V]) Has(key K) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	elem, ok := b.xmap[key]
-	return ok && elem.Value.state == stateInitialized
+	_, ok := b.xmap[key]
+	return ok
 }
 
 // Load an initialized value.
@@ -100,7 +116,7 @@ func (b *Backend[K, V]) Load(key K) (value V, ok bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if elem, ok := b.xmap[key]; ok && elem.Value.state == stateInitialized {
+	if elem, ok := b.xmap[key]; ok {
 		b.hit(elem)
 		return elem.Value.Value, true
 	}
@@ -117,9 +133,7 @@ func (b *Backend[K, V]) Range(f func(key K, value V) bool) {
 	b.mu.Lock()
 	elems := make([]*list.Element[Record[K, V]], 0, len(b.xmap))
 	for _, elem := range b.xmap {
-		if elem.Value.state == stateInitialized {
-			elems = append(elems, elem)
-		}
+		elems = append(elems, elem)
 	}
 	b.mu.Unlock()
 
@@ -137,7 +151,7 @@ func (b *Backend[K, V]) Evict(key K) (V, bool) {
 
 	var zero V
 
-	if elem, ok := b.xmap[key]; ok && elem.Value.state == stateInitialized {
+	if elem, ok := b.xmap[key]; ok {
 		b.delete(elem)
 		return elem.Value.Value, true
 	}
@@ -156,22 +170,20 @@ func (b *Backend[K, V]) StoreTTL(key K, value V, ttl time.Duration) {
 	defer b.mu.Unlock()
 
 	if elem, ok := b.xmap[key]; ok {
-		switch elem.Value.state {
-		case stateInitialized:
-			b.delete(elem)
-
-		default:
-			delete(b.xmap, key)
-			elem.Value.state = stateOverwritten
-		}
+		b.delete(elem)
 	}
 
-	// Note: unlike Fetch, Store never lets map readers
-	// see uninitialized elements.
+	if c, ok := b.inflight[key]; ok {
+		delete(b.inflight, key)
+		c.overwritten = true
+		c.wg.Done()
+	}
 
-	new := list.NewElement(Record[K, V]{})
-	deadline := b.prepareDeadline(ttl)
-	new.Value.Initialize(key, value, deadline)
+	new := list.NewElement(Record[K, V]{
+		Key:      key,
+		Value:    value,
+		deadline: b.prepareDeadline(ttl),
+	})
 	b.list.PushBackElem(new)
 	b.xmap[key] = new
 	b.recordMaxLen()
@@ -192,64 +204,113 @@ func (b *Backend[K, V]) Fetch(key K, f func() (V, error)) (value V, err error) {
 // If a value exists, f will not be called, otherwise f will be called to fetch the new value.
 // It panics if f panics. Concurrent fetches for the same key will block and return a single result.
 func (b *Backend[K, V]) FetchTTL(key K, f func() (V, time.Duration, error)) (value V, err error) {
-tryLoadStore:
-	b.mu.Lock()
-	if elem, ok := b.xmap[key]; ok {
-		if elem.Value.state == stateInitialized {
+	for {
+		b.mu.Lock()
+		if elem, ok := b.xmap[key]; ok {
 			b.hit(elem)
 			b.mu.Unlock()
 			return elem.Value.Value, nil
 		}
 
-		b.mu.Unlock()
-		elem.Value.wg.Wait()
-
-		goto tryLoadStore
-	}
-
-	new := list.NewElement(Record[K, V]{})
-	new.Value.wg.Add(1)
-	b.xmap[key] = new
-	b.recordMaxLen()
-	b.mu.Unlock()
-
-	defer new.Value.wg.Done()
-
-	defer func() {
-		if r := recover(); r != nil {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-
-			if new.Value.state == stateUninitialized {
-				delete(b.xmap, key)
+		if c, ok := b.inflight[key]; ok {
+			c.hasWaiters = true
+			b.mu.Unlock()
+			c.wg.Wait()
+			if c.panicked || c.overwritten {
+				continue
 			}
-
-			panic(r)
+			return c.val, c.err
 		}
-	}()
+
+		c := b.getCall()
+		c.wg.Add(1)
+		if b.inflight == nil {
+			b.inflight = make(map[K]*call[V])
+		}
+		b.inflight[key] = c
+		b.mu.Unlock()
+
+		return b.doFetch(key, c, f)
+	}
+}
+
+func (b *Backend[K, V]) getCall() *call[V] {
+	if c := b.freeCalls; c != nil {
+		b.freeCalls = c.next
+		c.next = nil
+		b.numFreeCalls--
+		return c
+	}
+	return &call[V]{}
+}
+
+func (b *Backend[K, V]) putCall(c *call[V]) {
+	if b.numFreeCalls >= maxFreeCalls {
+		return
+	}
+	var zero V
+	c.val = zero
+	c.err = nil
+	c.hasWaiters = false
+	c.overwritten = false
+	c.panicked = false
+	c.next = b.freeCalls
+	b.freeCalls = c
+	b.numFreeCalls++
+}
+
+func (b *Backend[K, V]) doFetch(key K, c *call[V], f func() (V, time.Duration, error)) (V, error) {
+	normalReturn := false
+	defer b.cleanupFetchPanic(key, c, &normalReturn)
 
 	value, ttl, err := f()
+	normalReturn = true
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if new.Value.state == stateOverwritten {
-		// Already deleted from map by Store().
+	if c.overwritten {
+		b.mu.Unlock()
 		return value, err
 	}
 
-	if err != nil {
-		delete(b.xmap, key)
+	delete(b.inflight, key)
+	c.val = value
+	c.err = err
 
-		return value, err
+	if err == nil {
+		new := list.NewElement(Record[K, V]{
+			Key:      key,
+			Value:    value,
+			deadline: b.prepareDeadline(ttl),
+		})
+		b.list.PushBackElem(new)
+		b.xmap[key] = new
+		b.recordMaxLen()
+		b.deleteOverflow()
 	}
 
-	deadline := b.prepareDeadline(ttl)
-	b.list.PushBackElem(new)
-	new.Value.Initialize(key, value, deadline)
-	b.deleteOverflow()
+	c.wg.Done()
+	if !c.hasWaiters {
+		b.putCall(c)
+	}
+	b.mu.Unlock()
 
-	return value, nil
+	return value, err
+}
+
+func (b *Backend[K, V]) cleanupFetchPanic(key K, c *call[V], normalReturn *bool) {
+	if *normalReturn {
+		return
+	}
+	b.mu.Lock()
+	if !c.overwritten {
+		c.panicked = true
+		delete(b.inflight, key)
+		c.wg.Done()
+		if !c.hasWaiters {
+			b.putCall(c)
+		}
+	}
+	b.mu.Unlock()
 }
 
 func (b *Backend[K, V]) now() int64 {
