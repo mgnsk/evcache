@@ -37,6 +37,7 @@ func (p Policy) String() string {
 
 // Backend implements cache backend.
 type Backend[K comparable, V any] struct {
+	start            time.Time
 	done             chan struct{}
 	timer            *time.Timer                       // timer until the next element expiry.
 	xmap             map[K]*list.Element[Record[K, V]] // map of uninitialized and initialized elements
@@ -48,6 +49,7 @@ type Backend[K comparable, V any] struct {
 	lastLen          int
 	numDeleted       uint64
 	mu               sync.Mutex
+	closeOnce        sync.Once
 	policy           Policy
 	gcStarted        bool
 }
@@ -57,10 +59,8 @@ func (b *Backend[K, V]) Init(capacity int, policy Policy, defaultTTL time.Durati
 	if capacity < 0 {
 		capacity = 0
 	}
-	t := time.NewTimer(0)
-	<-t.C
 
-	b.timer = t
+	b.start = time.Now()
 	b.done = make(chan struct{})
 	b.xmap = make(map[K]*list.Element[Record[K, V]], capacity)
 	b.cap = capacity
@@ -72,7 +72,9 @@ func (b *Backend[K, V]) Init(capacity int, policy Policy, defaultTTL time.Durati
 // Close stops the backend cleanup loop
 // and allows the cache backend to be garbage collected.
 func (b *Backend[K, V]) Close() {
-	close(b.done)
+	b.closeOnce.Do(func() {
+		close(b.done)
+	})
 }
 
 // Len returns the number of initialized values.
@@ -247,17 +249,25 @@ tryLoadStore:
 	return value, nil
 }
 
+func (b *Backend[K, V]) now() int64 {
+	return int64(time.Since(b.start))
+}
+
 func (b *Backend[K, V]) prepareDeadline(ttl time.Duration) int64 {
 	var deadline int64
 
 	if ttl > 0 {
 		b.onceStartCleanupLoop()
 
-		now := time.Now()
-		deadline = now.Add(ttl).Truncate(b.debounce).Add(b.debounce).UnixNano()
+		now := b.now()
+		deadline = now + int64(ttl)
+		if b.debounce > 0 {
+			d := int64(b.debounce)
+			deadline = (deadline/d + 1) * d
+		}
 
 		if b.earliestExpireAt == 0 || deadline < b.earliestExpireAt {
-			b.resetTimer(now.UnixNano(), deadline)
+			b.resetTimer(now, deadline)
 		}
 	}
 
@@ -266,7 +276,7 @@ func (b *Backend[K, V]) prepareDeadline(ttl time.Duration) int64 {
 
 func (b *Backend[K, V]) resetTimer(now, deadline int64) {
 	b.earliestExpireAt = deadline
-	after := time.Duration(deadline - now)
+	after := max(time.Duration(deadline-now), 0)
 	b.timer.Reset(after)
 }
 
@@ -311,6 +321,10 @@ func (b *Backend[K, V]) onceStartCleanupLoop() {
 	}
 
 	b.gcStarted = true
+	b.timer = time.NewTimer(0)
+	if !b.timer.Stop() {
+		<-b.timer.C
+	}
 
 	go func() {
 		defer b.timer.Stop()
@@ -320,8 +334,10 @@ func (b *Backend[K, V]) onceStartCleanupLoop() {
 			case <-b.done:
 				return
 
-			case now := <-b.timer.C:
-				b.DoCleanup(now.UnixNano())
+			case <-b.timer.C:
+				b.mu.Lock()
+				b.doCleanupLocked(b.now())
+				b.mu.Unlock()
 			}
 		}
 	}()
@@ -332,25 +348,25 @@ func (b *Backend[K, V]) DoCleanup(nowNano int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	var (
-		expired  []*list.Element[Record[K, V]]
-		earliest int64
-	)
+	b.doCleanupLocked(nowNano)
+}
 
-	b.list.Do(func(elem *list.Element[Record[K, V]]) bool {
+func (b *Backend[K, V]) doCleanupLocked(nowNano int64) {
+	var earliest int64
+
+	for elem := b.list.Front(); elem != nil; {
+		next := elem.Next()
 		deadline := elem.Value.deadline
 
-		if deadline > 0 && deadline < nowNano {
-			expired = append(expired, elem)
-		} else if deadline > 0 && (earliest == 0 || deadline < earliest) {
-			earliest = deadline
+		if deadline > 0 {
+			if deadline <= nowNano {
+				b.delete(elem)
+			} else if earliest == 0 || deadline < earliest {
+				earliest = deadline
+			}
 		}
 
-		return true
-	})
-
-	for _, elem := range expired {
-		b.delete(elem)
+		elem = next
 	}
 
 	switch earliest {
