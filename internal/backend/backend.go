@@ -35,6 +35,8 @@ func (p Policy) String() string {
 	}
 }
 
+const minMapShrinkLen = 128
+
 // Backend implements cache backend.
 type Backend[K comparable, V any] struct {
 	start            time.Time
@@ -46,8 +48,7 @@ type Backend[K comparable, V any] struct {
 	cap              int
 	defaultTTL       time.Duration
 	debounce         time.Duration
-	lastLen          int
-	numDeleted       uint64
+	maxLen           int
 	mu               sync.Mutex
 	closeOnce        sync.Once
 	policy           Policy
@@ -173,6 +174,7 @@ func (b *Backend[K, V]) StoreTTL(key K, value V, ttl time.Duration) {
 	new.Value.Initialize(key, value, deadline)
 	b.list.PushBackElem(new)
 	b.xmap[key] = new
+	b.recordMaxLen()
 	b.deleteOverflow()
 }
 
@@ -208,6 +210,7 @@ tryLoadStore:
 	new := list.NewElement(Record[K, V]{})
 	new.Value.wg.Add(1)
 	b.xmap[key] = new
+	b.recordMaxLen()
 	b.mu.Unlock()
 
 	defer new.Value.wg.Done()
@@ -298,19 +301,19 @@ func (b *Backend[K, V]) deleteOverflow() {
 	}
 }
 
+func (b *Backend[K, V]) recordMaxLen() {
+	if b.cap == 0 && len(b.xmap) > b.maxLen {
+		b.maxLen = len(b.xmap)
+	}
+}
+
 // delete an initialized element.
 func (b *Backend[K, V]) delete(elem *list.Element[Record[K, V]]) {
 	delete(b.xmap, elem.Value.Key)
 	b.list.Remove(elem)
-	b.numDeleted++
 
-	if b.lastLen == 0 {
-		b.lastLen = len(b.xmap)
-	}
-
-	if b.numDeleted > uint64(b.lastLen)/2 {
-		b.numDeleted = 0
-		b.lastLen = len(b.xmap)
+	if b.cap == 0 && b.maxLen >= minMapShrinkLen && len(b.xmap) <= b.maxLen/4 {
+		b.maxLen = len(b.xmap)
 		b.xmap = maps.Clone(b.xmap)
 	}
 }
