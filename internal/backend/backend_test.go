@@ -451,7 +451,7 @@ func TestExpire(t *testing.T) {
 	n := 10
 	for i := range n {
 		// Store records in descending TTL order.
-		b.StoreTTL(i, 0, time.Duration(n-1)*time.Millisecond)
+		b.StoreTTL(i, 0, time.Duration(n-i)*time.Millisecond)
 	}
 
 	EventuallyTrue(t, func() bool {
@@ -598,7 +598,7 @@ func overflowAndCollectKeys(t *testing.T, b *backend.Backend[int, int], capacity
 			newKeys[key] = struct{}{}
 			return true
 		})
-		Equal(t, len(oldKeys), capacity)
+		Equal(t, len(newKeys), capacity)
 
 		t.Log("determining the evicted key")
 		var missingKeys []int

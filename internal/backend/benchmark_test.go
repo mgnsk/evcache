@@ -104,7 +104,11 @@ func BenchmarkMapIter(b *testing.B) {
 	} {
 		b.Run(fmt.Sprint(n), newTimePerElementBench(
 			func() (map[int]*backend.Record[int, int], int) {
-				m := createMap[int, int](n, nil)
+				i := 0
+				m := createMap[int, int](n, func(k *int, _ *int) {
+					*k = i
+					i++
+				})
 				return m, n
 			},
 			func(m map[int]*backend.Record[int, int]) {
