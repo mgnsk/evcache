@@ -13,12 +13,12 @@ import (
 )
 
 func BenchmarkCleanup(b *testing.B) {
-	for _, policy := range []string{
+	for _, policy := range []backend.Policy{
 		backend.FIFO,
 		backend.LRU,
 		backend.LFU,
 	} {
-		b.Run(policy, func(b *testing.B) {
+		b.Run(policy.String(), func(b *testing.B) {
 			for _, size := range []int{
 				1e3,
 				1e4,
@@ -28,7 +28,7 @@ func BenchmarkCleanup(b *testing.B) {
 				b.Run(fmt.Sprint(size), newTimePerElementBench(
 					func() (*backend.Backend[int, int], int) {
 						var be backend.Backend[int, int]
-						be.Init(0, "", 0, 0)
+						be.Init(0, policy, 0, 0)
 						b.Cleanup(be.Close)
 
 						// Fill the cache.
@@ -104,7 +104,11 @@ func BenchmarkMapIter(b *testing.B) {
 	} {
 		b.Run(fmt.Sprint(n), newTimePerElementBench(
 			func() (map[int]*backend.Record[int, int], int) {
-				m := createMap[int, int](n, nil)
+				i := 0
+				m := createMap[int, int](n, func(k *int, _ *int) {
+					*k = i
+					i++
+				})
 				return m, n
 			},
 			func(m map[int]*backend.Record[int, int]) {

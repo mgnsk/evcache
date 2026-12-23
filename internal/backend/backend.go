@@ -11,36 +11,73 @@ import (
 	"github.com/mgnsk/evcache/v4/list"
 )
 
+// Policy is a cache eviction policy.
+type Policy uint8
+
 // Available cache eviction policies.
 const (
-	FIFO = "fifo"
-	LFU  = "lfu"
-	LRU  = "lru"
+	FIFO Policy = iota
+	LFU
+	LRU
 )
+
+// String returns the string representation of the policy.
+func (p Policy) String() string {
+	switch p {
+	case FIFO:
+		return "fifo"
+	case LFU:
+		return "lfu"
+	case LRU:
+		return "lru"
+	default:
+		return "unknown"
+	}
+}
+
+const (
+	minMapShrinkLen = 128
+	maxFreeCalls    = 16
+)
+
+type call[V any] struct {
+	wg          sync.WaitGroup
+	val         V
+	err         error
+	next        *call[V]
+	hasWaiters  bool
+	overwritten bool
+	panicked    bool
+}
 
 // Backend implements cache backend.
 type Backend[K comparable, V any] struct {
+	start            time.Time
 	done             chan struct{}
 	timer            *time.Timer                       // timer until the next element expiry.
-	xmap             map[K]*list.Element[Record[K, V]] // map of uninitialized and initialized elements
+	xmap             map[K]*list.Element[Record[K, V]] // map of initialized elements
+	inflight         map[K]*call[V]                    // map of in-flight Fetch calls
+	freeCalls        *call[V]                          // bounded freelist of unused call structs
 	list             list.List[Record[K, V]]           // list of initialized elements
-	policy           string
 	earliestExpireAt int64
 	cap              int
 	defaultTTL       time.Duration
 	debounce         time.Duration
-	lastLen          int
-	numDeleted       uint64
+	maxLen           int
+	numFreeCalls     int
 	mu               sync.Mutex
+	closeOnce        sync.Once
+	policy           Policy
 	gcStarted        bool
 }
 
 // Init initializes the cache.
-func (b *Backend[K, V]) Init(capacity int, policy string, defaultTTL time.Duration, debounce time.Duration) {
-	t := time.NewTimer(0)
-	<-t.C
+func (b *Backend[K, V]) Init(capacity int, policy Policy, defaultTTL time.Duration, debounce time.Duration) {
+	if capacity < 0 {
+		capacity = 0
+	}
 
-	b.timer = t
+	b.start = time.Now()
 	b.done = make(chan struct{})
 	b.xmap = make(map[K]*list.Element[Record[K, V]], capacity)
 	b.cap = capacity
@@ -52,7 +89,9 @@ func (b *Backend[K, V]) Init(capacity int, policy string, defaultTTL time.Durati
 // Close stops the backend cleanup loop
 // and allows the cache backend to be garbage collected.
 func (b *Backend[K, V]) Close() {
-	close(b.done)
+	b.closeOnce.Do(func() {
+		close(b.done)
+	})
 }
 
 // Len returns the number of initialized values.
@@ -68,8 +107,8 @@ func (b *Backend[K, V]) Has(key K) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	elem, ok := b.xmap[key]
-	return ok && elem.Value.state == stateInitialized
+	_, ok := b.xmap[key]
+	return ok
 }
 
 // Load an initialized value.
@@ -77,7 +116,7 @@ func (b *Backend[K, V]) Load(key K) (value V, ok bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if elem, ok := b.xmap[key]; ok && elem.Value.state == stateInitialized {
+	if elem, ok := b.xmap[key]; ok {
 		b.hit(elem)
 		return elem.Value.Value, true
 	}
@@ -94,9 +133,7 @@ func (b *Backend[K, V]) Range(f func(key K, value V) bool) {
 	b.mu.Lock()
 	elems := make([]*list.Element[Record[K, V]], 0, len(b.xmap))
 	for _, elem := range b.xmap {
-		if elem.Value.state == stateInitialized {
-			elems = append(elems, elem)
-		}
+		elems = append(elems, elem)
 	}
 	b.mu.Unlock()
 
@@ -114,7 +151,7 @@ func (b *Backend[K, V]) Evict(key K) (V, bool) {
 
 	var zero V
 
-	if elem, ok := b.xmap[key]; ok && elem.Value.state == stateInitialized {
+	if elem, ok := b.xmap[key]; ok {
 		b.delete(elem)
 		return elem.Value.Value, true
 	}
@@ -133,24 +170,23 @@ func (b *Backend[K, V]) StoreTTL(key K, value V, ttl time.Duration) {
 	defer b.mu.Unlock()
 
 	if elem, ok := b.xmap[key]; ok {
-		switch elem.Value.state {
-		case stateInitialized:
-			b.delete(elem)
-
-		default:
-			delete(b.xmap, key)
-			elem.Value.state = stateOverwritten
-		}
+		b.delete(elem)
 	}
 
-	// Note: unlike Fetch, Store never lets map readers
-	// see uninitialized elements.
+	if c, ok := b.inflight[key]; ok {
+		delete(b.inflight, key)
+		c.overwritten = true
+		c.wg.Done()
+	}
 
-	new := list.NewElement(Record[K, V]{})
-	deadline := b.prepareDeadline(ttl)
-	new.Value.Initialize(key, value, deadline)
+	new := list.NewElement(Record[K, V]{
+		Key:      key,
+		Value:    value,
+		deadline: b.prepareDeadline(ttl),
+	})
 	b.list.PushBackElem(new)
 	b.xmap[key] = new
+	b.recordMaxLen()
 	b.deleteOverflow()
 }
 
@@ -168,63 +204,117 @@ func (b *Backend[K, V]) Fetch(key K, f func() (V, error)) (value V, err error) {
 // If a value exists, f will not be called, otherwise f will be called to fetch the new value.
 // It panics if f panics. Concurrent fetches for the same key will block and return a single result.
 func (b *Backend[K, V]) FetchTTL(key K, f func() (V, time.Duration, error)) (value V, err error) {
-tryLoadStore:
-	b.mu.Lock()
-	if elem, ok := b.xmap[key]; ok {
-		if elem.Value.state == stateInitialized {
+	for {
+		b.mu.Lock()
+		if elem, ok := b.xmap[key]; ok {
 			b.hit(elem)
 			b.mu.Unlock()
 			return elem.Value.Value, nil
 		}
 
-		b.mu.Unlock()
-		elem.Value.wg.Wait()
-
-		goto tryLoadStore
-	}
-
-	new := list.NewElement(Record[K, V]{})
-	new.Value.wg.Add(1)
-	b.xmap[key] = new
-	b.mu.Unlock()
-
-	defer new.Value.wg.Done()
-
-	defer func() {
-		if r := recover(); r != nil {
-			b.mu.Lock()
-			defer b.mu.Unlock()
-
-			if new.Value.state == stateUninitialized {
-				delete(b.xmap, key)
+		if c, ok := b.inflight[key]; ok {
+			c.hasWaiters = true
+			b.mu.Unlock()
+			c.wg.Wait()
+			if c.panicked || c.overwritten {
+				continue
 			}
-
-			panic(r)
+			return c.val, c.err
 		}
-	}()
+
+		c := b.getCall()
+		c.wg.Add(1)
+		if b.inflight == nil {
+			b.inflight = make(map[K]*call[V])
+		}
+		b.inflight[key] = c
+		b.mu.Unlock()
+
+		return b.doFetch(key, c, f)
+	}
+}
+
+func (b *Backend[K, V]) getCall() *call[V] {
+	if c := b.freeCalls; c != nil {
+		b.freeCalls = c.next
+		c.next = nil
+		b.numFreeCalls--
+		return c
+	}
+	return &call[V]{}
+}
+
+func (b *Backend[K, V]) putCall(c *call[V]) {
+	if b.numFreeCalls >= maxFreeCalls {
+		return
+	}
+	var zero V
+	c.val = zero
+	c.err = nil
+	c.hasWaiters = false
+	c.overwritten = false
+	c.panicked = false
+	c.next = b.freeCalls
+	b.freeCalls = c
+	b.numFreeCalls++
+}
+
+func (b *Backend[K, V]) doFetch(key K, c *call[V], f func() (V, time.Duration, error)) (V, error) {
+	normalReturn := false
+	defer b.cleanupFetchPanic(key, c, &normalReturn)
 
 	value, ttl, err := f()
+	normalReturn = true
 
 	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	if new.Value.state == stateOverwritten {
-		// Already deleted from map by Store().
+	if c.overwritten {
+		b.mu.Unlock()
 		return value, err
 	}
 
-	if err != nil {
-		delete(b.xmap, key)
+	delete(b.inflight, key)
+	c.val = value
+	c.err = err
 
-		return value, err
+	if err == nil {
+		new := list.NewElement(Record[K, V]{
+			Key:      key,
+			Value:    value,
+			deadline: b.prepareDeadline(ttl),
+		})
+		b.list.PushBackElem(new)
+		b.xmap[key] = new
+		b.recordMaxLen()
+		b.deleteOverflow()
 	}
 
-	deadline := b.prepareDeadline(ttl)
-	b.list.PushBackElem(new)
-	new.Value.Initialize(key, value, deadline)
-	b.deleteOverflow()
+	c.wg.Done()
+	if !c.hasWaiters {
+		b.putCall(c)
+	}
+	b.mu.Unlock()
 
-	return value, nil
+	return value, err
+}
+
+func (b *Backend[K, V]) cleanupFetchPanic(key K, c *call[V], normalReturn *bool) {
+	if *normalReturn {
+		return
+	}
+	b.mu.Lock()
+	if !c.overwritten {
+		c.panicked = true
+		delete(b.inflight, key)
+		c.wg.Done()
+		if !c.hasWaiters {
+			b.putCall(c)
+		}
+	}
+	b.mu.Unlock()
+}
+
+func (b *Backend[K, V]) now() int64 {
+	return int64(time.Since(b.start))
 }
 
 func (b *Backend[K, V]) prepareDeadline(ttl time.Duration) int64 {
@@ -233,11 +323,15 @@ func (b *Backend[K, V]) prepareDeadline(ttl time.Duration) int64 {
 	if ttl > 0 {
 		b.onceStartCleanupLoop()
 
-		now := time.Now()
-		deadline = now.Add(ttl).Truncate(b.debounce).Add(b.debounce).UnixNano()
+		now := b.now()
+		deadline = now + int64(ttl)
+		if b.debounce > 0 {
+			d := int64(b.debounce)
+			deadline = (deadline/d + 1) * d
+		}
 
 		if b.earliestExpireAt == 0 || deadline < b.earliestExpireAt {
-			b.resetTimer(now.UnixNano(), deadline)
+			b.resetTimer(now, deadline)
 		}
 	}
 
@@ -246,7 +340,7 @@ func (b *Backend[K, V]) prepareDeadline(ttl time.Duration) int64 {
 
 func (b *Backend[K, V]) resetTimer(now, deadline int64) {
 	b.earliestExpireAt = deadline
-	after := time.Duration(deadline - now)
+	after := max(time.Duration(deadline-now), 0)
 	b.timer.Reset(after)
 }
 
@@ -268,19 +362,19 @@ func (b *Backend[K, V]) deleteOverflow() {
 	}
 }
 
+func (b *Backend[K, V]) recordMaxLen() {
+	if b.cap == 0 && len(b.xmap) > b.maxLen {
+		b.maxLen = len(b.xmap)
+	}
+}
+
 // delete an initialized element.
 func (b *Backend[K, V]) delete(elem *list.Element[Record[K, V]]) {
 	delete(b.xmap, elem.Value.Key)
 	b.list.Remove(elem)
-	b.numDeleted++
 
-	if b.lastLen == 0 {
-		b.lastLen = len(b.xmap)
-	}
-
-	if b.numDeleted > uint64(b.lastLen)/2 {
-		b.numDeleted = 0
-		b.lastLen = len(b.xmap)
+	if b.cap == 0 && b.maxLen >= minMapShrinkLen && len(b.xmap) <= b.maxLen/2 {
+		b.maxLen = len(b.xmap)
 		b.xmap = maps.Clone(b.xmap)
 	}
 }
@@ -291,6 +385,10 @@ func (b *Backend[K, V]) onceStartCleanupLoop() {
 	}
 
 	b.gcStarted = true
+	b.timer = time.NewTimer(0)
+	if !b.timer.Stop() {
+		<-b.timer.C
+	}
 
 	go func() {
 		defer b.timer.Stop()
@@ -300,8 +398,10 @@ func (b *Backend[K, V]) onceStartCleanupLoop() {
 			case <-b.done:
 				return
 
-			case now := <-b.timer.C:
-				b.DoCleanup(now.UnixNano())
+			case <-b.timer.C:
+				b.mu.Lock()
+				b.doCleanupLocked(b.now())
+				b.mu.Unlock()
 			}
 		}
 	}()
@@ -312,25 +412,25 @@ func (b *Backend[K, V]) DoCleanup(nowNano int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	var (
-		expired  []*list.Element[Record[K, V]]
-		earliest int64
-	)
+	b.doCleanupLocked(nowNano)
+}
 
-	b.list.Do(func(elem *list.Element[Record[K, V]]) bool {
+func (b *Backend[K, V]) doCleanupLocked(nowNano int64) {
+	var earliest int64
+
+	for elem := b.list.Front(); elem != nil; {
+		next := elem.Next()
 		deadline := elem.Value.deadline
 
-		if deadline > 0 && deadline < nowNano {
-			expired = append(expired, elem)
-		} else if deadline > 0 && (earliest == 0 || deadline < earliest) {
-			earliest = deadline
+		if deadline > 0 {
+			if deadline <= nowNano {
+				b.delete(elem)
+			} else if earliest == 0 || deadline < earliest {
+				earliest = deadline
+			}
 		}
 
-		return true
-	})
-
-	for _, elem := range expired {
-		b.delete(elem)
+		elem = next
 	}
 
 	switch earliest {

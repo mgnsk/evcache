@@ -25,7 +25,7 @@ func main() {
 
 	// Fetches an existing value or calls the callback to get a new value.
 	result, err := c.Fetch("key", func() (string, error) {
-		// Possibly a very long network call. It only blocks write access to this key.
+		// Possibly a very long network call. It only blocks concurrent Fetch calls for this key.
 		// Read access for this key returns as if the value does not exist.
 		return "value", nil
 	})

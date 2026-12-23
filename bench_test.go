@@ -68,12 +68,12 @@ func BenchmarkFetchNotExists(b *testing.B) {
 }
 
 func BenchmarkLoad(b *testing.B) {
-	for _, policy := range []string{
+	for _, policy := range []evcache.Policy{
 		evcache.FIFO,
 		evcache.LRU,
 		evcache.LFU,
 	} {
-		b.Run(policy, func(b *testing.B) {
+		b.Run(policy.String(), func(b *testing.B) {
 			c := evcache.New[int, int](
 				evcache.WithPolicy(policy),
 			)

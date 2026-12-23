@@ -6,12 +6,12 @@ import (
 	"time"
 )
 
-// Must that error did not occur.
+// Must asserts that error did not occur.
 func Must(t testing.TB, err error) {
 	t.Helper()
 
 	if err != nil {
-		t.Fatalf("expected success")
+		t.Fatalf("expected success, got error: %v", err)
 	}
 }
 

@@ -49,7 +49,7 @@ func startBlockedFetch(t *testing.T, b *backend.Backend[string, string]) (unbloc
 
 func TestFetchBlocksCacheEmpty(t *testing.T) {
 	var b backend.Backend[string, string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	t.Cleanup(startBlockedFetch(t, &b))
@@ -59,7 +59,7 @@ func TestFetchBlocksCacheEmpty(t *testing.T) {
 
 func TestFetchBlocksNonBlockingEvict(t *testing.T) {
 	var b backend.Backend[string, string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	t.Cleanup(startBlockedFetch(t, &b))
@@ -70,7 +70,7 @@ func TestFetchBlocksNonBlockingEvict(t *testing.T) {
 
 func TestFetchBlocksAutoexpiryOtherKeys(t *testing.T) {
 	var b backend.Backend[string, string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	t.Cleanup(startBlockedFetch(t, &b))
@@ -86,7 +86,7 @@ func TestFetchBlocksAutoexpiryOtherKeys(t *testing.T) {
 
 func TestFetchBlocksNonBlockingHas(t *testing.T) {
 	var b backend.Backend[string, string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	t.Cleanup(startBlockedFetch(t, &b))
@@ -100,7 +100,7 @@ func TestFetchBlocksNonBlockingHas(t *testing.T) {
 
 func TestFetchBlocksNonBlockingRange(t *testing.T) {
 	var b backend.Backend[string, string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	t.Cleanup(startBlockedFetch(t, &b))
@@ -120,7 +120,7 @@ func TestFetchBlocksNonBlockingRange(t *testing.T) {
 
 func TestStoreDiscardsInFlightFetch(t *testing.T) {
 	var b backend.Backend[string, string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	unblock := startBlockedFetch(t, &b)
@@ -141,7 +141,7 @@ func TestStoreDiscardsInFlightFetch(t *testing.T) {
 
 func TestFetchCallbackPanic(t *testing.T) {
 	var b backend.Backend[string, string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	func() {
@@ -181,9 +181,10 @@ func TestFetchCallbackPanic(t *testing.T) {
 func TestConcurrentFetch(t *testing.T) {
 	t.Run("returns error", func(t *testing.T) {
 		var b backend.Backend[string, string]
-		b.Init(0, "", 0, 0)
+		b.Init(0, backend.FIFO, 0, 0)
 		t.Cleanup(b.Close)
 
+		errFetch := fmt.Errorf("error fetching value")
 		errCh := make(chan error)
 		fetchStarted := make(chan struct{})
 
@@ -196,20 +197,58 @@ func TestConcurrentFetch(t *testing.T) {
 
 		<-fetchStarted
 		go func() {
-			errCh <- fmt.Errorf("error fetching value")
+			errCh <- errFetch
 		}()
 
-		v, err := b.Fetch("key", func() (string, error) {
+		called := false
+		_, err := b.Fetch("key", func() (string, error) {
+			called = true
 			return "value", nil
 		})
 
+		Equal(t, called, false)
+		Equal(t, err, errFetch)
+
+		// Subsequent fetch after the failed in-flight call succeeds.
+		v, err := b.Fetch("key", func() (string, error) {
+			return "value", nil
+		})
 		Must(t, err)
 		Equal(t, v, "value")
 	})
 
+	t.Run("store unblocks waiting fetch", func(t *testing.T) {
+		var b backend.Backend[string, string]
+		b.Init(0, backend.FIFO, 0, 0)
+		t.Cleanup(b.Close)
+
+		unblock := startBlockedFetch(t, &b)
+		defer unblock()
+
+		waiterDone := make(chan string, 1)
+		go func() {
+			v, err := b.Fetch("key", func() (string, error) {
+				return "from-waiter", nil
+			})
+			Must(t, err)
+			waiterDone <- v
+		}()
+
+		// Give the waiter a moment to join the in-flight call, then overwrite via Store.
+		time.Sleep(10 * time.Millisecond)
+		b.Store("key", "from-store")
+
+		select {
+		case v := <-waiterDone:
+			Equal(t, v, "from-store")
+		case <-time.After(time.Second):
+			t.Fatal("waiting Fetch did not unblock after Store")
+		}
+	})
+
 	t.Run("returns value", func(t *testing.T) {
 		var b backend.Backend[string, string]
-		b.Init(0, "", 0, 0)
+		b.Init(0, backend.FIFO, 0, 0)
 		t.Cleanup(b.Close)
 
 		valueCh := make(chan string)
@@ -262,7 +301,7 @@ func TestExpiryLoopDebounce(t *testing.T) {
 	var debounceDisabledBuckets int
 	{
 		var b backend.Backend[int, int]
-		b.Init(0, "", 0, 0)
+		b.Init(0, backend.FIFO, 0, 0)
 		t.Cleanup(b.Close)
 
 		// Store n elements with nth of debounce TTL.
@@ -279,7 +318,7 @@ func TestExpiryLoopDebounce(t *testing.T) {
 	var debounceEnabledBuckets int
 	{
 		var b backend.Backend[int, int]
-		b.Init(0, "", 0, debounce)
+		b.Init(0, backend.FIFO, 0, debounce)
 		t.Cleanup(b.Close)
 
 		// Store n elements with nth of debounce TTL.
@@ -298,7 +337,7 @@ func TestExpiryLoopDebounce(t *testing.T) {
 
 func TestEvict(t *testing.T) {
 	var b backend.Backend[string, string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	b.Store("key", "value")
@@ -314,7 +353,7 @@ func TestOverflow(t *testing.T) {
 	capacity := 100
 
 	var b backend.Backend[int, int]
-	b.Init(capacity, "", 0, 0)
+	b.Init(capacity, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	for i := 0; i < 2*capacity; i++ {
@@ -330,7 +369,7 @@ func TestOverflowEvictionOrder(t *testing.T) {
 		t.Parallel()
 
 		var b backend.Backend[int, int]
-		b.Init(capacity, "", 0, 0)
+		b.Init(capacity, backend.FIFO, 0, 0)
 		t.Cleanup(b.Close)
 
 		fillCache(t, &b, capacity)
@@ -406,13 +445,13 @@ func TestOverflowEvictionOrder(t *testing.T) {
 
 func TestExpire(t *testing.T) {
 	var b backend.Backend[int, int]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	n := 10
 	for i := range n {
 		// Store records in descending TTL order.
-		b.StoreTTL(i, 0, time.Duration(n-1)*time.Millisecond)
+		b.StoreTTL(i, 0, time.Duration(n-i)*time.Millisecond)
 	}
 
 	EventuallyTrue(t, func() bool {
@@ -422,7 +461,7 @@ func TestExpire(t *testing.T) {
 
 func TestExpireEdgeCase(t *testing.T) {
 	var b backend.Backend[int, *string]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 	t.Cleanup(b.Close)
 
 	v1 := new(string)
@@ -449,7 +488,7 @@ func TestExpireEdgeCase(t *testing.T) {
 
 func TestMapShrink(t *testing.T) {
 	var b backend.Backend[int, struct{}]
-	b.Init(0, "", 0, 0)
+	b.Init(0, backend.FIFO, 0, 0)
 
 	n := 1_000_000
 
@@ -559,7 +598,7 @@ func overflowAndCollectKeys(t *testing.T, b *backend.Backend[int, int], capacity
 			newKeys[key] = struct{}{}
 			return true
 		})
-		Equal(t, len(oldKeys), capacity)
+		Equal(t, len(newKeys), capacity)
 
 		t.Log("determining the evicted key")
 		var missingKeys []int

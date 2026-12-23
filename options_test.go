@@ -15,21 +15,19 @@ func TestWithPolicyInvalidPanics(t *testing.T) {
 		}
 	}()
 
-	evcache.New[int, int](evcache.WithPolicy("bogus"))
+	evcache.New[int, int](evcache.WithPolicy(evcache.Policy(99)))
 }
 
 func TestWithPolicyFIFO(t *testing.T) {
-	for _, policy := range []string{"", evcache.FIFO} {
-		c := evcache.New[int, int](evcache.WithCapacity(2), evcache.WithPolicy(policy))
+	c := evcache.New[int, int](evcache.WithCapacity(2), evcache.WithPolicy(evcache.FIFO))
 
-		c.Store(1, 1)
-		c.Store(2, 2)
-		c.Store(3, 3) // Overflows the cache, evicting the oldest key.
+	c.Store(1, 1)
+	c.Store(2, 2)
+	c.Store(3, 3) // Overflows the cache, evicting the oldest key.
 
-		Equal(t, c.Has(1), false)
-		Equal(t, c.Has(2), true)
-		Equal(t, c.Has(3), true)
-	}
+	Equal(t, c.Has(1), false)
+	Equal(t, c.Has(2), true)
+	Equal(t, c.Has(3), true)
 }
 
 func TestWithPolicyLRU(t *testing.T) {

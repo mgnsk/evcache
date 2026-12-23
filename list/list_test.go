@@ -282,6 +282,21 @@ func TestMoveForward(t *testing.T) {
 		assertEqual(t, l.Front().Value, "two")
 		assertEqual(t, l.Back().Value, "three")
 	})
+	t.Run("back element stays at back", func(t *testing.T) {
+		var l list.List[string]
+
+		l.PushBack("one")
+		l.PushBack("two")
+		l.PushBack("three")
+		l.Move(l.Back(), 1)
+		l.Move(l.Back(), 5)
+
+		expectValidRing(t, &l)
+		assertEqual(t, l.Len(), 3)
+		expectHasExactElements(t, &l, "one", "two", "three")
+		assertEqual(t, l.Front().Value, "one")
+		assertEqual(t, l.Back().Value, "three")
+	})
 }
 
 func TestMoveBackwards(t *testing.T) {
@@ -314,6 +329,82 @@ func TestMoveBackwards(t *testing.T) {
 		assertEqual(t, l.Front().Value, "one")
 		assertEqual(t, l.Back().Value, "two")
 	})
+
+	t.Run("front element stays at front", func(t *testing.T) {
+		var l list.List[string]
+
+		l.PushBack("one")
+		l.PushBack("two")
+		l.PushBack("three")
+		l.Move(l.Front(), -1)
+		l.Move(l.Front(), -5)
+
+		expectValidRing(t, &l)
+		assertEqual(t, l.Len(), 3)
+		expectHasExactElements(t, &l, "one", "two", "three")
+		assertEqual(t, l.Front().Value, "one")
+		assertEqual(t, l.Back().Value, "three")
+	})
+}
+
+func TestForeignAndNilGuards(t *testing.T) {
+	var l1, l2, empty list.List[string]
+	a := l1.PushBack("a")
+	b := l1.PushBack("b")
+	x := l2.PushBack("x")
+	detached := list.NewElement("d")
+
+	// Empty list operations with nil/foreign elements are no-ops.
+	empty.Remove(nil)
+	empty.Remove(a)
+	empty.MoveToFront(nil)
+	empty.MoveToFront(a)
+	empty.MoveToBack(nil)
+	empty.MoveToBack(a)
+	empty.Move(nil, 1)
+	empty.Move(a, 1)
+	assertEqual(t, empty.Len(), 0)
+
+	// PushBackElem / PushFrontElem ignore nil or already-linked elements.
+	l1.PushBackElem(nil)
+	l1.PushFrontElem(nil)
+	l1.PushBackElem(a)
+	l1.PushFrontElem(x)
+	assertEqual(t, l1.Len(), 2)
+	assertEqual(t, l2.Len(), 1)
+
+	// Move operations with nil, detached, or foreign elements are no-ops.
+	l1.MoveAfter(nil, b)
+	l1.MoveAfter(a, nil)
+	l1.MoveAfter(x, b)
+	l1.MoveAfter(a, x)
+	l1.MoveAfter(detached, b)
+	l1.MoveBefore(nil, a)
+	l1.MoveBefore(b, nil)
+	l1.MoveBefore(x, a)
+	l1.MoveBefore(b, x)
+	l1.MoveBefore(detached, a)
+	l1.MoveToFront(x)
+	l1.MoveToBack(x)
+	l1.Move(x, 1)
+	l1.Move(detached, -1)
+	expectValidRing(t, &l1)
+	expectHasExactElements(t, &l1, "a", "b")
+	expectValidRing(t, &l2)
+	expectHasExactElements(t, &l2, "x")
+
+	// Removing foreign element or double-removing is a no-op.
+	l1.Remove(x)
+	l1.Remove(detached)
+	l1.Remove(nil)
+	assertEqual(t, l1.Len(), 2)
+	assertEqual(t, l2.Len(), 1)
+
+	l1.Remove(a)
+	l1.Remove(a)
+	assertEqual(t, l1.Len(), 1)
+	expectValidRing(t, &l1)
+	expectHasExactElements(t, &l1, "b")
 }
 
 func TestEmptyList(t *testing.T) {
@@ -353,8 +444,29 @@ func TestDo(t *testing.T) {
 func expectValidRing[T any](t testing.TB, l *list.List[T]) {
 	t.Helper()
 
+	if l.Len() == 0 {
+		assertEqual(t, l.Front(), (*list.Element[T])(nil))
+		assertEqual(t, l.Back(), (*list.Element[T])(nil))
+		return
+	}
+
 	assertEqual(t, l.Front().Prev(), nil)
 	assertEqual(t, l.Back().Next(), nil)
+
+	var fwd []*list.Element[T]
+	for e := l.Front(); e != nil; e = e.Next() {
+		fwd = append(fwd, e)
+	}
+	assertEqual(t, len(fwd), l.Len())
+
+	var bwd []*list.Element[T]
+	for e := l.Back(); e != nil; e = e.Prev() {
+		bwd = append(bwd, e)
+	}
+	assertEqual(t, len(bwd), l.Len())
+	for i := range fwd {
+		assertEqual(t, fwd[i], bwd[len(bwd)-1-i])
+	}
 }
 
 func expectHasExactElements[T any](t testing.TB, l *list.List[T], elements ...T) {
