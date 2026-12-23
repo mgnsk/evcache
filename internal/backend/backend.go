@@ -11,12 +11,29 @@ import (
 	"github.com/mgnsk/evcache/v4/list"
 )
 
+// Policy is a cache eviction policy.
+type Policy uint8
+
 // Available cache eviction policies.
 const (
-	FIFO = "fifo"
-	LFU  = "lfu"
-	LRU  = "lru"
+	FIFO Policy = iota
+	LFU
+	LRU
 )
+
+// String returns the string representation of the policy.
+func (p Policy) String() string {
+	switch p {
+	case FIFO:
+		return "fifo"
+	case LFU:
+		return "lfu"
+	case LRU:
+		return "lru"
+	default:
+		return "unknown"
+	}
+}
 
 // Backend implements cache backend.
 type Backend[K comparable, V any] struct {
@@ -24,7 +41,6 @@ type Backend[K comparable, V any] struct {
 	timer            *time.Timer                       // timer until the next element expiry.
 	xmap             map[K]*list.Element[Record[K, V]] // map of uninitialized and initialized elements
 	list             list.List[Record[K, V]]           // list of initialized elements
-	policy           string
 	earliestExpireAt int64
 	cap              int
 	defaultTTL       time.Duration
@@ -32,11 +48,15 @@ type Backend[K comparable, V any] struct {
 	lastLen          int
 	numDeleted       uint64
 	mu               sync.Mutex
+	policy           Policy
 	gcStarted        bool
 }
 
 // Init initializes the cache.
-func (b *Backend[K, V]) Init(capacity int, policy string, defaultTTL time.Duration, debounce time.Duration) {
+func (b *Backend[K, V]) Init(capacity int, policy Policy, defaultTTL time.Duration, debounce time.Duration) {
+	if capacity < 0 {
+		capacity = 0
+	}
 	t := time.NewTimer(0)
 	<-t.C
 
