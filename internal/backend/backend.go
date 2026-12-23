@@ -373,7 +373,7 @@ func (b *Backend[K, V]) delete(elem *list.Element[Record[K, V]]) {
 	delete(b.xmap, elem.Value.Key)
 	b.list.Remove(elem)
 
-	if b.cap == 0 && b.maxLen >= minMapShrinkLen && len(b.xmap) <= b.maxLen/4 {
+	if b.cap == 0 && b.maxLen >= minMapShrinkLen && len(b.xmap) <= b.maxLen/2 {
 		b.maxLen = len(b.xmap)
 		b.xmap = maps.Clone(b.xmap)
 	}
