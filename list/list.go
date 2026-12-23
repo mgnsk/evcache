@@ -37,7 +37,11 @@ func (l *List[V]) PushBack(value V) *Element[V] {
 }
 
 // PushBackElem inserts a new element at the back of list l.
+// If e is nil or already belongs to a list, the list is not modified.
 func (l *List[V]) PushBackElem(e *Element[V]) {
+	if e == nil || e.list != nil {
+		return
+	}
 	e.list = l
 	if l.tail != nil {
 		l.tail.link(e)
@@ -54,7 +58,11 @@ func (l *List[V]) PushFront(value V) *Element[V] {
 }
 
 // PushFrontElem inserts a new element at the front of list l.
+// If e is nil or already belongs to a list, the list is not modified.
 func (l *List[V]) PushFrontElem(e *Element[V]) {
+	if e == nil || e.list != nil {
+		return
+	}
 	e.list = l
 	if l.tail != nil {
 		l.tail.link(e)
@@ -86,8 +94,9 @@ func (l *List[V]) Do(f func(e *Element[V]) bool) {
 
 // MoveAfter moves an element to its new position after mark.
 // If mark == l.Back(), e becomes the new back element.
+// If e or mark is not an element of l, or e == mark, the list is not modified.
 func (l *List[V]) MoveAfter(e, mark *Element[V]) {
-	if e == mark {
+	if e == nil || mark == nil || e.list != l || mark.list != l || e == mark {
 		return
 	}
 
@@ -102,9 +111,10 @@ func (l *List[V]) MoveAfter(e, mark *Element[V]) {
 }
 
 // MoveBefore moves an element to its new position before mark.
-// if mark == l.Front(), e becomes the new front element.
+// If mark == l.Front(), e becomes the new front element.
+// If e or mark is not an element of l, or e == mark, the list is not modified.
 func (l *List[V]) MoveBefore(e, mark *Element[V]) {
-	if e == mark {
+	if e == nil || mark == nil || e.list != l || mark.list != l || e == mark {
 		return
 	}
 
@@ -116,33 +126,32 @@ func (l *List[V]) MoveBefore(e, mark *Element[V]) {
 }
 
 // MoveToFront moves the element to the front of list l.
+// If e is not an element of l, the list is not modified.
 func (l *List[V]) MoveToFront(e *Element[V]) {
 	l.MoveBefore(e, l.Front())
 }
 
 // MoveToBack moves the element to the back of list l.
+// If e is not an element of l, the list is not modified.
 func (l *List[V]) MoveToBack(e *Element[V]) {
 	l.MoveAfter(e, l.Back())
 }
 
 // Move moves element e forward or backwards by at most delta positions
 // or until the element becomes the front or back element in the list.
+// If e is not an element of l, the list is not modified.
 func (l *List[V]) Move(e *Element[V], delta int) {
-	if l.tail == nil {
-		panic("list: invalid element")
-	}
-
-	if l.len == 1 && e != l.tail {
-		panic("list: invalid element")
+	if e == nil || e.list != l || delta == 0 {
+		return
 	}
 
 	mark := e
 
 	switch {
-	case delta == 0:
-		return
-
 	case delta > 0:
+		if e == l.tail {
+			return
+		}
 		for i := 0; i < delta; i++ {
 			if mark = mark.next; mark == l.tail {
 				break
@@ -152,8 +161,12 @@ func (l *List[V]) Move(e *Element[V], delta int) {
 		l.MoveAfter(e, mark)
 
 	case delta < 0:
+		front := l.tail.next
+		if e == front {
+			return
+		}
 		for i := 0; i > delta; i-- {
-			if mark = mark.prev; mark == l.tail.next {
+			if mark = mark.prev; mark == front {
 				break
 			}
 		}
@@ -163,7 +176,11 @@ func (l *List[V]) Move(e *Element[V], delta int) {
 }
 
 // Remove an element from the list.
+// If e is not an element of l, the list is not modified.
 func (l *List[V]) Remove(e *Element[V]) {
+	if e == nil || e.list != l {
+		return
+	}
 	e.list = nil
 	l.remove(e)
 }
